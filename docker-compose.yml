@@ -1,0 +1,28 @@
+services:
+  ops:
+    build: .
+    image: log-compress-ops:local
+    ports:
+      - "8000:8000"
+    environment:
+      WORKER_PORT: "18080"
+      PROBE_TIMEOUT_MS: "1200"
+      PROBE_INTERVAL_MS: "2000"
+      INCIDENT_PROBE_INTERVAL_MS: "500"
+      COLLECTION_TIMEOUT_MS: "6000"
+      REPORT_DELAY_MS: "0"
+      RESTART_COOLDOWN_MS: "1500"
+      PY_SPY_BIN: "/usr/local/bin/py-spy"
+    # py-spy attaches to a same-uid child; no extra capabilities are needed.
+    # Uncomment only if your runtime denies ptrace entirely:
+    # cap_add:
+    #   - SYS_PTRACE
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
