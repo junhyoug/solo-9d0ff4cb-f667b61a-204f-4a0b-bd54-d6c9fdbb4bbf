@@ -12,6 +12,9 @@ services:
       COLLECTION_TIMEOUT_MS: "6000"
       REPORT_DELAY_MS: "0"
       RESTART_COOLDOWN_MS: "1500"
+      SELFCHECK_DURATION_MS: "15000"
+      SELFCHECK_POLL_INTERVAL_MS: "400"
+      SELFCHECK_LATE_WATCH_MS: "45000"
       PY_SPY_BIN: "/usr/local/bin/py-spy"
     # py-spy attaches to a same-uid child; no extra capabilities are needed.
     # Uncomment only if your runtime denies ptrace entirely:

@@ -134,6 +134,20 @@
     </div>
   </div>
 
+  <div class="section-title">压缩线程自检<span style="text-transform:none;letter-spacing:0">（HTTP 探测正常时压缩线程也可能卡住 · <span id="selfcheck-limit">每轮限时 15s</span> · 同时只跑一轮）</span></div>
+  <div class="card">
+    <div class="controls">
+      <button id="btn-selfcheck" class="primary">开始一轮自检</button>
+      <span class="sub">三个压缩线程各领一份预置日志样本，压缩→解压→核对原文后逐条回报；健康探测照常。</span>
+    </div>
+    <div class="controls" style="margin-top:10px">
+      <span class="kv"><b>演练开关</b>（可让指定线程暂不领样，或领样后拖延回报；也可用顶部失联按钮演练中途换代）</span>
+    </div>
+    <div class="controls" style="margin-top:8px" id="thread-controls"></div>
+    <div id="selfcheck-current" style="margin-top:12px"></div>
+  </div>
+  <div id="selfcheck-rounds"></div>
+
   <div class="section-title">事件记录（新到旧）</div>
   <div id="episodes"><div class="empty">尚无事件。点击「让样例失去响应」，下次探测超时后会开始限时取栈。</div></div>
 
@@ -151,6 +165,40 @@ const phaseText = { healthy: "健康", monitoring: "监控中", collecting: "取
 const dispositionText = { collecting: "采集中", kept: "保留原进程", restarted: "已重启", restart_failed: "重启失败", superseded: "旧进程事件" };
 const dispositionClass = { collecting: "collecting", kept: "kept", restarted: "restarted", restart_failed: "restarted", superseded: "late" };
 const collectionText = { running: "进行中", done: "已取得", error: "取栈失败", timed_out: "超时未回报" };
+const scStatusText = { pending: "未领样", claimed: "已开工", done: "已回报", withdrawn: "已撤下" };
+const scOutcomeText = { reported_ok: "通过", reported_fail: "校验失败", unclaimed: "未领样（已撤下）", stuck: "已开工未回报", interrupted: "中断" };
+const scOutcomeClass = { reported_ok: "kept", reported_fail: "restarted", unclaimed: "late", stuck: "restarted", interrupted: "late" };
+const scCloseText = { all_done: "全部回报，提前结束", deadline: "到时结束", interrupted: "中途换代中断" };
+
+let lastThreadConfig = { hold: [false, false, false], stall: [0, 0, 0] };
+
+// Build the per-thread drill switches once; refresh() only updates labels.
+(function buildThreadControls() {
+  const box = $("thread-controls");
+  for (let i = 0; i < 3; i++) {
+    const span = document.createElement("span");
+    span.style.cssText = "display:inline-flex;gap:6px;align-items:center;margin-right:16px";
+    span.innerHTML = `<span class="pill" id="tc-pill-${i}"><span class="dot"></span><span>线程${i}</span></span>
+      <button id="btn-hold-${i}">暂停领样</button>
+      <label style="color:var(--muted);font-size:12px">领样后拖延 <input id="stall-${i}" type="number" min="0" max="120" step="1" value="0" style="width:64px"> s</label>
+      <button id="btn-stall-${i}">应用</button>`;
+    box.appendChild(span);
+  }
+  for (let i = 0; i < 3; i++) {
+    $("btn-hold-" + i).onclick = async () => {
+      const hold = !lastThreadConfig.hold[i];
+      try { await post("/api/selfcheck/thread", {thread: i, hold}); toast(`线程${i}已${hold ? "暂停领样" : "恢复领样"}。`); }
+      catch (e) { toast("设置失败：" + e.message, true); }
+      refresh();
+    };
+    $("btn-stall-" + i).onclick = async () => {
+      const stall = parseFloat($("stall-" + i).value || "0");
+      try { await post("/api/selfcheck/thread", {thread: i, stall}); toast(`线程${i}领样后拖延已设为 ${stall}s（只影响之后领的样）。`); }
+      catch (e) { toast("设置失败：" + e.message, true); }
+      refresh();
+    };
+  }
+})();
 
 let toastTimer = null;
 function toast(msg, isErr) {
@@ -184,6 +232,97 @@ $("btn-delay").onclick = async () => {
   catch (e) { toast("设置失败：" + e.message, true); }
   refresh();
 };
+$("btn-selfcheck").onclick = async () => {
+  try { await post("/api/selfcheck/start", {}); toast("自检已开始：三个压缩线程各自领样、压缩、解压核对后逐条回报。"); }
+  catch (e) { toast("无法开始自检：" + e.message, true); }
+  refresh();
+};
+
+function scThreadRow(e) {
+  const status = e.outcome
+    ? `<span class="tag ${scOutcomeClass[e.outcome] || ""}">${esc(scOutcomeText[e.outcome] || e.outcome)}</span>`
+    : `<span class="tag collecting">${esc(scStatusText[e.status] || e.status)}</span>`;
+  let check = "—", detail = "";
+  if (e.status === "done") {
+    check = e.ok && e.restored_match ? '<span class="ok">通过</span>' : '<span class="bad">失败</span>';
+    detail = `${e.sample_bytes}B → ${e.compressed_bytes}B · ${e.error || "解压核对原文一致"}`;
+  }
+  return `<tr>
+    <td>compress-${e.index}</td>
+    <td>${status}</td>
+    <td>${esc(fmt(e.claimed_at))}</td>
+    <td>${esc(fmt(e.reported_at))}</td>
+    <td>${check}</td>
+    <td>${esc(detail)}</td>
+  </tr>`;
+}
+
+function scThreadTable(threads) {
+  return `<table>
+    <thead><tr><th>线程</th><th>状态</th><th>领样</th><th>回报</th><th>校验</th><th>说明</th></tr></thead>
+    <tbody>${threads.map(scThreadRow).join("")}</tbody>
+  </table>`;
+}
+
+function renderThreadControls(cfg) {
+  lastThreadConfig = cfg;
+  for (let i = 0; i < 3; i++) {
+    const held = !!cfg.hold[i], stall = cfg.stall[i] || 0;
+    const pill = $("tc-pill-" + i);
+    pill.className = "pill " + (held || stall > 0 ? "warn" : "ok");
+    pill.innerHTML = `<span class="dot"></span><span>线程${i} ${held ? "暂停领样" : "正常领样"}${stall > 0 ? ` · 拖延${stall}s` : ""}</span>`;
+    $("btn-hold-" + i).textContent = held ? "恢复领样" : "暂停领样";
+    const input = $("stall-" + i);
+    if (document.activeElement !== input) input.value = stall;
+  }
+}
+
+function renderScCurrent(sc, serverTime) {
+  const box = $("selfcheck-current");
+  const r = sc.current;
+  $("btn-selfcheck").disabled = !!r;
+  if (!r) {
+    box.innerHTML = '<div class="empty" style="padding:8px 0">当前没有进行中的自检。</div>';
+    return;
+  }
+  const remain = Math.max(0, r.deadline_at - serverTime);
+  box.innerHTML = `<div class="kv" style="margin-bottom:6px;color:var(--text)">
+      <span>第 <b>#${r.id}</b> 轮</span><span>gen <b>${r.generation}</b></span><span>PID <b>${r.pid}</b></span>
+      <span>限时 <b>${r.duration}s</b></span><span>剩余 <b>${remain.toFixed(1)}s</b></span><span>${esc(r.summary)}</span>
+    </div>
+    ${scThreadTable(r.threads)}`;
+}
+
+function renderScHistory(rounds) {
+  const box = $("selfcheck-rounds");
+  if (!rounds.length) {
+    box.innerHTML = "";
+    return;
+  }
+  box.innerHTML = rounds.map(r => {
+    const late = r.late_results.length
+      ? `<div class="kv" style="color:var(--warn)">迟到结果（仅归档，不改写本轮，也不算进下一轮）：${r.late_results.map(l =>
+          `线程${l.index} ${l.ok && l.restored_match ? "通过" : "失败"} · 回报于 ${esc(fmt(l.reported_at))}`).join("；")}</div>`
+      : "";
+    const note = r.close_note ? `<div class="kv" style="color:var(--warn)">${esc(r.close_note)}</div>` : "";
+    const err = r.close_error ? `<div class="kv" style="color:var(--bad)">${esc(r.close_error)}</div>` : "";
+    const cls = r.close_reason === "all_done" ? "kept" : (r.close_reason === "interrupted" ? "late" : "collecting");
+    return `<div class="episode">
+      <div class="episode-head">
+        <strong>#${r.id} 自检</strong>
+        <span class="tag ${cls}">${esc(scCloseText[r.close_reason] || r.close_reason)}</span>
+        <span class="kv"><span>gen <b>${r.generation}</b></span><span>PID <b>${r.pid}</b></span>
+          <span>开始 <b>${esc(fmt(r.started_at))}</b></span><span>限时 <b>${r.duration}s</b></span>
+          <span>${esc(r.summary)}</span></span>
+      </div>
+      <div class="episode-body">
+        ${note}${err}
+        ${scThreadTable(r.threads)}
+        ${late}
+      </div>
+    </div>`;
+  }).join("");
+}
 
 function probeRow(p, isFinal) {
   const cls = p.ok ? "ok" : "bad";
@@ -261,6 +400,12 @@ function render(data) {
   const cfg = data.config;
   $("gen-sub").textContent = `探测 ${cfg.probe_timeout}s / ${cfg.probe_interval}s · 取栈限时 ${cfg.collection_timeout}s · 回报延迟 ${data.report_delay}s · ${cfg.py_spy ? "py-spy 就绪" : "无 py-spy"}`;
   $("delay").value = data.report_delay;
+
+  const sc = data.selfcheck;
+  $("selfcheck-limit").textContent = `每轮限时 ${sc.duration}s`;
+  renderThreadControls(sc.thread_config);
+  renderScCurrent(sc, data.server_time);
+  renderScHistory(sc.rounds);
 
   const box = $("episodes");
   if (!data.episodes.length) {

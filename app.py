@@ -64,6 +64,38 @@ def api_report_delay():
     return jsonify({"ok": True, "report_delay": value})
 
 
+@app.post("/api/selfcheck/start")
+def api_selfcheck_start():
+    try:
+        round_info = controller.start_selfcheck()
+    except OpsError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 409
+    return jsonify({"ok": True, "round": round_info})
+
+
+@app.post("/api/selfcheck/thread")
+def api_selfcheck_thread():
+    payload = request.get_json(silent=True) or {}
+    try:
+        thread = int(payload.get("thread"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "thread 必须是 0、1、2"}), 400
+    hold = payload.get("hold")
+    if hold is not None:
+        hold = bool(hold)
+    stall = payload.get("stall")
+    if stall is not None:
+        try:
+            stall = float(stall)
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "stall 必须是数字"}), 400
+    try:
+        config = controller.set_selfcheck_thread(thread, hold=hold, stall=stall)
+    except OpsError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 409
+    return jsonify({"ok": True, "threads": config})
+
+
 @app.get("/healthz")
 def healthz():
     return jsonify({"ok": True})

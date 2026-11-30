@@ -13,6 +13,8 @@ The controller implements the anti-pattern guard the ops page is about:
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import shlex
@@ -57,6 +59,11 @@ class Config:
     # "py-spy dump --pid <pid>" (it is still bounded by the collection deadline).
     dump_command: Optional[list[str]] = None
     max_episodes: int = 20
+    # Compression-thread self-check: one time-boxed round at a time.
+    selfcheck_duration: float = 15.0
+    selfcheck_poll_interval: float = 0.4
+    selfcheck_late_watch: float = 45.0
+    max_selfcheck_rounds: int = 10
 
     @classmethod
     def from_env(cls, worker_script: str) -> "Config":
@@ -79,6 +86,9 @@ class Config:
             restart_cooldown=env_float("RESTART_COOLDOWN_MS", 1000.0) / 1000.0,
             py_spy=os.environ.get("PY_SPY_BIN", ""),
             dump_command=shlex.split(override) if override else None,
+            selfcheck_duration=env_float("SELFCHECK_DURATION_MS", 15000.0) / 1000.0,
+            selfcheck_poll_interval=env_float("SELFCHECK_POLL_INTERVAL_MS", 400.0) / 1000.0,
+            selfcheck_late_watch=env_float("SELFCHECK_LATE_WATCH_MS", 45000.0) / 1000.0,
         )
 
 
@@ -138,6 +148,79 @@ class Episode:
         }
 
 
+@dataclass
+class SelfcheckRound:
+    """One time-boxed self-check round against the compression threads.
+
+    Each thread is offered one preset log sample; it must claim the sample,
+    compress it, decompress it and verify the original before the deadline.
+    Outcomes are fixed when the round closes; results that arrive afterwards
+    are archived in ``late_results`` and never change the closed round.
+    """
+
+    id: int
+    generation: int
+    pid: int
+    port: int
+    started_at: float
+    started_mono: float
+    deadline_at: float
+    deadline_mono: float
+    duration: float
+    state: str = "running"  # running | closed
+    close_reason: Optional[str] = None  # all_done | deadline | interrupted
+    close_note: str = ""
+    closed_at: Optional[float] = None
+    close_error: Optional[str] = None
+    threads: list[dict[str, Any]] = field(default_factory=list)
+    late_results: list[dict[str, Any]] = field(default_factory=list)
+    late_watch_until_mono: float = 0.0
+
+    def summary(self) -> str:
+        if self.state == "running":
+            done = sum(1 for e in self.threads if e["status"] == "done")
+            claimed = sum(1 for e in self.threads if e["status"] == "claimed")
+            return f"进行中：{done}/{len(self.threads)} 已回报，{claimed} 个已开工未回报"
+        labels = [
+            ("reported_ok", "通过"),
+            ("reported_fail", "校验失败"),
+            ("stuck", "已开工未回报"),
+            ("unclaimed", "未领样"),
+            ("interrupted", "中断"),
+        ]
+        parts = [
+            f"{sum(1 for e in self.threads if e['outcome'] == key)} {label}"
+            for key, label in labels
+            if any(e["outcome"] == key for e in self.threads)
+        ]
+        text = " · ".join(parts) or "无结果"
+        if self.late_results:
+            text += f"（另有 {len(self.late_results)} 条迟到结果仅归档）"
+        return text
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "generation": self.generation,
+            "pid": self.pid,
+            "port": self.port,
+            "started_at": self.started_at,
+            "started_at_iso": _iso(self.started_at),
+            "deadline_at": self.deadline_at,
+            "deadline_at_iso": _iso(self.deadline_at),
+            "duration": self.duration,
+            "state": self.state,
+            "close_reason": self.close_reason,
+            "close_note": self.close_note,
+            "closed_at": self.closed_at,
+            "closed_at_iso": _iso(self.closed_at),
+            "close_error": self.close_error,
+            "threads": [dict(entry) for entry in self.threads],
+            "late_results": [dict(entry) for entry in self.late_results],
+            "summary": self.summary(),
+        }
+
+
 class OpsController:
     def __init__(self, config: Config, *, autostart: bool = False) -> None:
         self.config = config
@@ -155,6 +238,17 @@ class OpsController:
         self._next_episode_id = 1
         self._report_delay = max(0.0, float(config.report_delay))
         self._py_spy = config.py_spy or shutil.which("py-spy") or ""
+        # Self-check state.  Rounds are bound to (pid, generation); only one
+        # round runs at a time.
+        self._sc_rounds: deque[SelfcheckRound] = deque(maxlen=config.max_selfcheck_rounds)
+        self._sc_current: Optional[SelfcheckRound] = None
+        self._sc_next_id = 1
+        self._sc_start_lock = threading.Lock()
+        self._sc_thread_cfg: dict[str, Any] = {
+            "generation": 0,
+            "hold": [False, False, False],
+            "stall": [0.0, 0.0, 0.0],
+        }
         if autostart:
             self.start()
 
@@ -279,6 +373,20 @@ class OpsController:
             with urllib.request.urlopen(url, timeout=timeout) as response:
                 payload = response.read()
                 return True, json.loads(payload.decode("utf-8")), None
+        except Exception as exc:  # network errors, timeouts, bad JSON
+            return False, None, exc
+
+    def _http_post_json(
+        self, port: int, path: str, payload: dict[str, Any], timeout: float
+    ) -> tuple[bool, Optional[dict], Optional[BaseException]]:
+        url = f"http://127.0.0.1:{port}{path}"
+        body = json.dumps(payload).encode("utf-8")
+        request = urllib.request.Request(
+            url, data=body, method="POST", headers={"Content-Type": "application/json"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return True, json.loads(response.read().decode("utf-8")), None
         except Exception as exc:  # network errors, timeouts, bad JSON
             return False, None, exc
 
@@ -703,6 +811,318 @@ class OpsController:
                     return
             stop_event.wait(self.config.incident_probe_interval)
 
+    # ------------------------------------------------------------------ self-check
+    # The HTTP probe can stay green while a compression thread is stuck, so
+    # the operator can start a time-boxed self-check round: each of the three
+    # compression threads gets one preset log sample, must compress it,
+    # decompress it and verify the original, and report back before the
+    # deadline.  One round at a time; health probing is unaffected.
+
+    @staticmethod
+    def _selfcheck_sample(round_id: int, index: int) -> bytes:
+        """Deterministic preset log sample for one thread of one round."""
+        lines = []
+        for n in range(160):
+            lines.append(
+                f"2026-11-29T10:{n // 60:02d}:{n % 60:02d}.{(n * 7) % 1000:03d} "
+                f"INFO selfcheck round={round_id} thread={index} line={n:04d} "
+                f"msg={'x' * (n % 41)}"
+            )
+        return ("\n".join(lines) + "\n").encode("utf-8")
+
+    def start_selfcheck(self) -> dict[str, Any]:
+        with self._sc_start_lock:
+            with self._lock:
+                current = self._sc_current
+                if current is not None and current.state == "running":
+                    raise OpsError(f"自检第 {current.id} 轮正在进行，同一时间只跑一轮")
+                instance = self._instance
+                generation = self._generation
+                round_id = self._sc_next_id
+                duration = self.config.selfcheck_duration
+            if instance is None or instance.proc.poll() is not None:
+                raise OpsError("样例进程当前不可用，无法自检")
+            now = time.time()
+            mono = time.monotonic()
+            samples = [self._selfcheck_sample(round_id, i) for i in range(3)]
+            payload = {
+                "round_id": round_id,
+                "expires_at": now + duration,
+                "samples_b64": [base64.b64encode(s).decode("ascii") for s in samples],
+            }
+            ok, data, err = self._http_post_json(
+                instance.port, "/admin/selfcheck/start", payload, timeout=3.0
+            )
+            if not ok or data is None:
+                raise OpsError(f"无法让样例开始自检: {err}")
+            if data.get("pid") != instance.pid:
+                raise OpsError("自检请求命中了其他样例进程，请刷新后重试")
+            with self._lock:
+                if self._instance is not instance or self._generation != generation:
+                    raise OpsError("自检启动期间样例换代，本轮已放弃，请重试")
+                round = SelfcheckRound(
+                    id=round_id,
+                    generation=generation,
+                    pid=instance.pid,
+                    port=instance.port,
+                    started_at=now,
+                    started_mono=mono,
+                    deadline_at=now + duration,
+                    deadline_mono=mono + duration,
+                    duration=duration,
+                    threads=[
+                        {
+                            "index": i,
+                            "sample_id": f"r{round_id}-t{i}",
+                            "sample_bytes": len(samples[i]),
+                            "sample_sha256": hashlib.sha256(samples[i]).hexdigest(),
+                            "status": "pending",  # pending|claimed|done|withdrawn
+                            "outcome": None,  # fixed at close
+                            "claimed_at": None,
+                            "reported_at": None,
+                            "ok": None,
+                            "error": None,
+                            "compressed_bytes": None,
+                            "restored_sha256": None,
+                            "restored_match": None,
+                            "late_result": False,
+                        }
+                        for i in range(3)
+                    ],
+                )
+                self._sc_next_id += 1
+                self._sc_current = round
+                self._sc_rounds.appendleft(round)
+            monitor = threading.Thread(
+                target=self._selfcheck_monitor,
+                args=(round, instance),
+                name=f"selfcheck-{round_id}",
+                daemon=True,
+            )
+            monitor.start()
+            return round.to_dict()
+
+    def set_selfcheck_thread(
+        self, thread: int, hold: Optional[bool] = None, stall: Optional[float] = None
+    ) -> dict[str, Any]:
+        if thread not in (0, 1, 2):
+            raise OpsError("thread 只能是 0、1、2")
+        if stall is not None and not 0.0 <= stall <= 120.0:
+            raise OpsError("领样后拖延秒数必须在 0 到 120 之间")
+        with self._lock:
+            instance = self._instance
+            generation = self._generation
+        if instance is None:
+            raise OpsError("样例进程当前不可用")
+        params = [f"thread={thread}"]
+        if hold is not None:
+            params.append(f"hold={'on' if hold else 'off'}")
+        if stall is not None:
+            params.append(f"stall={stall}")
+        ok, data, err = self._http_json(
+            instance.port, "/admin/selfcheck/thread?" + "&".join(params), timeout=2.0
+        )
+        if not ok or data is None:
+            raise OpsError(f"无法设置线程自检开关: {err}")
+        if data.get("pid") != instance.pid:
+            raise OpsError("样例进程已变化，请刷新后重试")
+        with self._lock:
+            if self._generation != generation or self._instance is not instance:
+                raise OpsError("样例进程已重启，设置未作用于新进程，请重试")
+            self._sc_thread_cfg = {
+                "generation": generation,
+                "hold": list(data.get("hold") or []),
+                "stall": list(data.get("stall") or []),
+            }
+        return {"hold": list(data.get("hold") or []), "stall": list(data.get("stall") or [])}
+
+    def _selfcheck_monitor(self, round: SelfcheckRound, instance: WorkerInstance) -> None:
+        try:
+            while not self._stop.is_set():
+                if not self._selfcheck_poll_once(round, instance):
+                    return
+                self._stop.wait(self.config.selfcheck_poll_interval)
+        except Exception as exc:
+            with self._lock:
+                if round.state == "running":
+                    self._selfcheck_finish_locked(round, "interrupted", f"自检监管异常: {exc}")
+
+    def _selfcheck_poll_once(self, round: SelfcheckRound, instance: WorkerInstance) -> bool:
+        """One monitor iteration; returns False when the monitor should exit."""
+        with self._lock:
+            if round.state == "running":
+                if self._instance is not instance or instance.generation != self._generation:
+                    self._selfcheck_finish_locked(
+                        round,
+                        "interrupted",
+                        f"自检中途样例换代（原 PID {round.pid}）；已回报的保留，其余标为中断。",
+                    )
+                    return False
+                if instance.proc.poll() is not None:
+                    self._selfcheck_finish_locked(
+                        round, "interrupted", f"自检中途样例进程 PID {round.pid} 已退出。"
+                    )
+                    return False
+            else:
+                # Late-watch mode: keep polling for a while so a stuck thread's
+                # late result can still be archived.  It never rewrites the
+                # closed round and never counts into the next round.
+                if not any(
+                    e["outcome"] == "stuck" and not e.get("late_result")
+                    for e in round.threads
+                ):
+                    return False
+                if time.monotonic() >= round.late_watch_until_mono:
+                    return False
+        ok, data, _err = self._http_json(instance.port, "/admin/selfcheck/state", timeout=1.5)
+        if ok and data is not None:
+            if data.get("pid") != instance.pid:
+                with self._lock:
+                    if round.state == "running":
+                        self._selfcheck_finish_locked(
+                            round,
+                            "interrupted",
+                            f"自检状态来自其他进程（PID {data.get('pid')}），按换代处理。",
+                        )
+                return False
+            worker_round = data.get("round")
+            with self._lock:
+                running = round.state == "running"
+            if isinstance(worker_round, dict) and worker_round.get("id") == round.id:
+                self._selfcheck_absorb(round, worker_round)
+                with self._lock:
+                    if isinstance(data.get("hold"), list) and isinstance(data.get("stall"), list):
+                        self._sc_thread_cfg = {
+                            "generation": round.generation,
+                            "hold": list(data["hold"]),
+                            "stall": list(data["stall"]),
+                        }
+            elif running:
+                with self._lock:
+                    self._selfcheck_finish_locked(
+                        round, "interrupted", "样例进程上找不到本轮自检，按中断处理。"
+                    )
+                return False
+            else:
+                return False  # closed already and the worker moved on
+        # A failed poll just means the worker is busy; wait for the deadline.
+        finalize = False
+        with self._lock:
+            if round.state != "running":
+                return True
+            if all(e["status"] == "done" for e in round.threads):
+                self._selfcheck_finish_locked(round, "all_done")
+                return False
+            if time.monotonic() >= round.deadline_mono:
+                finalize = True
+        if finalize:
+            self._selfcheck_finalize(round, instance)
+        return True
+
+    def _selfcheck_absorb(self, round: SelfcheckRound, worker_round: dict[str, Any]) -> None:
+        """Merge the worker's per-thread snapshot into the round."""
+        now = time.time()
+        with self._lock:
+            slots = worker_round.get("threads") or []
+            for slot in slots:
+                if not isinstance(slot, dict):
+                    continue
+                index = slot.get("index")
+                if not isinstance(index, int) or not 0 <= index < len(round.threads):
+                    continue
+                entry = round.threads[index]
+                status = slot.get("status")
+                if status == "claimed" and entry["status"] == "pending":
+                    entry["status"] = "claimed"
+                    entry["claimed_at"] = slot.get("claimed_at")
+                elif status == "withdrawn" and entry["status"] == "pending":
+                    entry["status"] = "withdrawn"
+                elif status == "done" and entry["status"] != "done":
+                    reported_at = slot.get("reported_at") or now
+                    result = {
+                        "index": index,
+                        "sample_id": entry["sample_id"],
+                        "claimed_at": slot.get("claimed_at"),
+                        "reported_at": reported_at,
+                        "reported_at_iso": _iso(reported_at),
+                        "ok": bool(slot.get("ok")),
+                        "error": slot.get("error"),
+                        "compressed_bytes": slot.get("compressed_bytes"),
+                        "restored_sha256": slot.get("restored_sha256"),
+                        "restored_match": slot.get("restored_sha256") == entry["sample_sha256"],
+                    }
+                    if round.state == "running" and reported_at <= round.deadline_at:
+                        entry["status"] = "done"
+                        entry["claimed_at"] = result["claimed_at"]
+                        entry["reported_at"] = reported_at
+                        entry["ok"] = result["ok"]
+                        entry["error"] = result["error"]
+                        entry["compressed_bytes"] = result["compressed_bytes"]
+                        entry["restored_sha256"] = result["restored_sha256"]
+                        entry["restored_match"] = result["restored_match"]
+                    elif not entry.get("late_result"):
+                        # Late: the round is closed (or past its deadline).
+                        # Archive only — the closed round must not change.
+                        entry["late_result"] = True
+                        round.late_results.append(
+                            {
+                                **result,
+                                "late": True,
+                                "archived_at": now,
+                                "archived_at_iso": _iso(now),
+                            }
+                        )
+
+    def _selfcheck_finalize(self, round: SelfcheckRound, instance: WorkerInstance) -> None:
+        """Deadline reached: withdraw unclaimed samples on the worker, then close."""
+        close_error = None
+        ok, data, err = self._http_post_json(
+            instance.port, "/admin/selfcheck/close", {"round_id": round.id}, timeout=2.0
+        )
+        if ok and data is not None and data.get("pid") == instance.pid:
+            worker_round = data.get("round")
+            if isinstance(worker_round, dict) and worker_round.get("id") == round.id:
+                self._selfcheck_absorb(round, worker_round)
+            else:
+                close_error = "撤下未领样本时样例返回了其他轮次"
+        else:
+            close_error = f"撤下未领样本失败: {err if err is not None else 'PID 不匹配'}"
+        with self._lock:
+            if close_error and round.state == "running":
+                round.close_error = close_error
+            self._selfcheck_finish_locked(round, "deadline")
+
+    def _selfcheck_finish_locked(
+        self, round: SelfcheckRound, reason: str, note: str = ""
+    ) -> None:
+        """Close the round and fix per-thread outcomes.  Caller holds the lock."""
+        if round.state != "running":
+            return
+        for entry in round.threads:
+            if entry["status"] == "done":
+                entry["outcome"] = (
+                    "reported_ok" if entry["ok"] and entry.get("restored_match") else "reported_fail"
+                )
+            elif reason == "interrupted":
+                entry["outcome"] = "interrupted"
+            elif entry["status"] == "claimed":
+                entry["outcome"] = "stuck"  # 已开工未回报
+            else:
+                entry["outcome"] = "unclaimed"  # 未领样，到时撤下
+        round.state = "closed"
+        round.close_reason = reason
+        round.close_note = note
+        round.closed_at = time.time()
+        if reason == "deadline" and any(e["outcome"] == "stuck" for e in round.threads):
+            round.late_watch_until_mono = time.monotonic() + self.config.selfcheck_late_watch
+
+    def _sc_thread_config_locked(self) -> dict[str, Any]:
+        """Last known worker-side thread switches.  Caller holds the lock."""
+        cfg = self._sc_thread_cfg
+        if cfg["generation"] != self._generation:
+            return {"hold": [False, False, False], "stall": [0.0, 0.0, 0.0]}
+        return {"hold": list(cfg["hold"]), "stall": list(cfg["stall"])}
+
     # ------------------------------------------------------------------ operator API
     def current_instance(self) -> Optional[WorkerInstance]:
         with self._lock:
@@ -740,6 +1160,18 @@ class OpsController:
         with self._lock:
             instance = self._instance
             episodes = [episode.to_dict() for episode in self._episodes]
+            sc_current = self._sc_current
+            if sc_current is not None and sc_current.state != "running":
+                sc_current = None
+            sc_rounds = [r.to_dict() for r in self._sc_rounds if r is not sc_current]
+            selfcheck = {
+                "duration": self.config.selfcheck_duration,
+                "poll_interval": self.config.selfcheck_poll_interval,
+                "late_watch": self.config.selfcheck_late_watch,
+                "current": sc_current.to_dict() if sc_current is not None else None,
+                "rounds": sc_rounds,
+                "thread_config": self._sc_thread_config_locked(),
+            }
             return {
                 "phase": self._phase,
                 "generation": self._generation,
@@ -767,6 +1199,7 @@ class OpsController:
                     "py_spy": self._py_spy or None,
                     "worker_script": os.path.basename(self.config.worker_script),
                 },
+                "selfcheck": selfcheck,
                 "episodes": episodes,
                 "server_time": time.time(),
             }
